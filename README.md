@@ -52,13 +52,22 @@ python serve.py            # http://127.0.0.1:8790
 
 | Что | Где |
 |---|---|
-| Задача Планировщика | `GigaApiWatchdog`, триггер «при входе», состояние `Ready/Running` |
+| Задача Планировщика | `GigaApiWatchdog`, триггер «при входе», запускает `wscript.exe run_watchdog.vbs` |
 | Сторож | `watchdog.py --loop --interval 120` — проверяет `/health`, поднимает при падении |
 | Запуск сервера | `run_service.vbs` (скрыто, через `cmd /c python serve.py`) |
 | Логи | `watchdog.log`, `serve_out.log`, `watchdog_out.log` в корне проекта |
 
 VBS-скрипты не содержат хардкода путей: ищут `python.exe` в `..\.venv`,
 `.\.venv`, затем в `PATH`. Каталог можно клонировать куда угодно.
+
+**Задача должна запускать именно `run_watchdog.vbs`, а не `python.exe` напрямую.**
+При прямом запуске `python.exe` висит чёрное окно консоли. Пересоздать задачу скрытой:
+
+```powershell
+$a = New-ScheduledTaskAction -Execute 'wscript.exe' `
+     -Argument '"<путь>\run_watchdog.vbs"' -WorkingDirectory '<путь>'
+Set-ScheduledTask -TaskName GigaApiWatchdog -Action $a
+```
 
 Управление:
 
