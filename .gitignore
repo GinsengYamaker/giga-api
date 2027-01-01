@@ -35,3 +35,4 @@ desktop.ini
 # --- Локальные заметки, которых не должно быть в публичном репо ---
 NOTES.local.md
 *.local.md
+.audit-backup/

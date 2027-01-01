@@ -56,13 +56,18 @@ class GigaClient:
             st = json.load(f)
         jar = []
         for c in st.get("cookies", []):
-            dom = c.get("domain", "")
-            if "giga.chat" in dom or "sber.ru" in dom:
+            dom = (c.get("domain") or "").lstrip(".").lower()
+            # Только cookie самого giga.chat. Раньше сюда попадали и sber.ru
+            # (bid, adtech_uid, sid_user и т.п.) — это чужие идентификаторы,
+            # которые незачем отправлять на giga.chat.
+            if dom == "giga.chat" or dom.endswith(".giga.chat"):
                 jar.append("%s=%s" % (c["name"], c["value"]))
         if not jar:
             raise GigaError("в state.json нет cookie для giga.chat")
         self._cookie = "; ".join(jar)
         self._ids = None
+        self._agents = None
+        self._role_ids = {}
         return len(jar)
 
     def _headers(self, app="neo", version="0.18.3", stream=False, referer=None):
@@ -339,14 +344,6 @@ class GigaClient:
         d = json.loads(body)
         return d.get("content") if isinstance(d, dict) else d
 
-    def agents(self):
-        h = self._headers()
-        code, body = self._raw("GET", "/api/giga-back-web/api/v0/agents?size=100", None, h)
-        if code != 200:
-            raise GigaError("agents HTTP %s" % code, code, body[:300])
-        d = json.loads(body)
-        return d.get("content") if isinstance(d, dict) else d
-
     # ---------- вложения ----------
 
     def _multipart(self, filename, mime, content):
@@ -444,8 +441,6 @@ class GigaClient:
 
     # совместимость со старым именем
     image_url_from_messages = image_urls
-
-    # ---------- видео ----------
 
     def video_create(self, query, fmt="HORIZONTAL", resolution="HD",
                      duration=5, sound=True):
