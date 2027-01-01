@@ -45,12 +45,23 @@ def log(msg):
         pass
 
 
+def auth_failed(d):
+    """Распознаёт новый и старый форматы /health без вывода upstream."""
+    auth_value = d.get("auth")
+    if auth_value is False:
+        return True
+    if isinstance(auth_value, str):
+        if '"result":false' in auth_value.replace(" ", ""):
+            return True
+    return '"result":false' in json.dumps(d).replace(" ", "")
+
+
 def health(timeout=6):
     """True — сервер отвечает и авторизация жива."""
     try:
         with urllib.request.urlopen(HEALTH, timeout=timeout) as r:
             d = json.loads(r.read().decode("utf-8"))
-        return bool(d.get("ok")), d
+        return bool(d.get("ok")) and not auth_failed(d), d
     except Exception as e:
         return False, {"error": str(e)}
 
@@ -108,9 +119,14 @@ def once():
     if ok:
         return 0
 
-    # сервер отвечает, но auth=false -> cookie протухли, перезапуск не поможет
-    if "result" in json.dumps(d) or (d.get("auth") is not None):
-        log("сервер жив, но авторизация не активна: %s" % str(d)[:200])
+    # Сервер отвечает, но авторизация не активна: перезапуск не поможет.
+    # Новый формат: ok=false, auth=false. Старый формат: ок может быть true,
+    # а auth — сырой JSON upstream с result=false. Не пишем его содержимое в лог.
+    auth_value = d.get("auth")
+    failed = auth_failed(d)
+    if (d.get("ok") is not True or failed) and (
+            "sessions_cached" in d or "auth" in d or "result" in json.dumps(d)):
+        log("сервер жив, но авторизация не активна")
         log("ПОЧИНИ РУКАМИ: запусти python login.py и обнови state.json")
         return 2
 
@@ -131,7 +147,7 @@ def once():
             if ok:
                 log("поднялся за %d с" % ((i + 1) * 2))
                 return 0
-        log("не поднялся за 40 с, смотри logs\\serve.log")
+        log("не поднялся за 40 с, смотри serve_out.log")
         return 1
     finally:
         release_lock()

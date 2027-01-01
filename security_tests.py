@@ -104,9 +104,11 @@ try:
         except Exception as e:
             check("картинка блокирует " + bad[:38], True, type(e).__name__)
 
-    # 3. CORS не отдаётся по умолчанию
+    # 3. CORS не отдаётся по умолчанию, а чужой Origin отклоняется до upstream.
+    fake.sent.clear()
     status, headers, _ = call(port, "GET", "/v1/models", headers={"Origin": "https://evil.example"})
-    check("нет Access-Control-Allow-Origin", "Access-Control-Allow-Origin" not in headers,
+    check("чужой Origin -> 403 без CORS", status == 403
+          and "Access-Control-Allow-Origin" not in headers and not fake.sent,
           "status=%d" % status)
 
     # 4. Изоляция клиентов.
@@ -158,6 +160,94 @@ try:
     check("X-Session-Key склеивает диалог",
           fake.sent[1]["session_id"] is not None, str([c["session_id"] for c in fake.sent]))
 
+    # 6б. X-Session-Id от ZCode разделяет разные чаты с одинаковым первым сообщением.
+    serve.SESSION_MAP.clear()
+    fake.sent.clear()
+    for session in ("zcode-chat-A", "zcode-chat-B"):
+        call(port, "POST", "/v1/chat/completions", body,
+             {"Content-Type": "application/json", "X-Session-Id": session})
+    before = len(fake.sent)
+    for session in ("zcode-chat-A", "zcode-chat-B"):
+        call(port, "POST", "/v1/chat/completions", body,
+             {"Content-Type": "application/json", "X-Session-Id": session})
+    zcode_sessions = [c["session_id"] for c in fake.sent[before:]]
+    check("разные X-Session-Id -> разные сессии",
+          zcode_sessions[0] != zcode_sessions[1] and all(zcode_sessions),
+          str(zcode_sessions))
+
+    # 6в. Чужой Origin и Host отклоняются ДО вызова upstream.
+    fake.sent.clear()
+    status, _, _ = call(port, "POST", "/v1/chat/completions", body,
+                        {"Content-Type": "text/plain", "Origin": "https://evil.example"})
+    check("cross-origin simple POST отклонён", status == 403 and not fake.sent,
+          "status=%d, upstream_calls=%d" % (status, len(fake.sent)))
+    status, _, _ = call(port, "GET", "/v1/models", headers={"Host": "evil.example"})
+    check("чужой Host отклонён", status == 403, "status=%d" % status)
+
+    # 6г. Один X-Session-Id не смешивает разные модели.
+    serve.SESSION_MAP.clear()
+    fake.sent.clear()
+    for model in ("gigachat", "gigachat-assistant"):
+        payload = json.dumps({"model": model,
+                              "messages": [{"role": "user", "content": "same"}]})
+        call(port, "POST", "/v1/chat/completions", payload,
+             {"Content-Type": "application/json", "X-Session-Id": "shared-chat"})
+    before = len(fake.sent)
+    for model in ("gigachat", "gigachat-assistant"):
+        payload = json.dumps({"model": model,
+                              "messages": [{"role": "user", "content": "same"}]})
+        call(port, "POST", "/v1/chat/completions", payload,
+             {"Content-Type": "application/json", "X-Session-Id": "shared-chat"})
+    model_sessions = [c["session_id"] for c in fake.sent[before:]]
+    check("один chat id + разные модели -> разные сессии",
+          model_sessions[0] != model_sessions[1] and all(model_sessions),
+          str(model_sessions))
+
+    # 6д. user — идентификатор пользователя OpenAI, а не идентификатор чата.
+    first = json.dumps({"model": "gigachat", "user": "person-1",
+                        "messages": [{"role": "user", "content": "first chat"}]})
+    second = json.dumps({"model": "gigachat", "user": "person-1",
+                         "messages": [{"role": "user", "content": "second chat"}]})
+    k1 = serve.dialog_key(json.loads(first)["messages"], "gigachat",
+                          client_id="anon", body_key=json.loads(first).get("conversation_id"))
+    k2 = serve.dialog_key(json.loads(second)["messages"], "gigachat",
+                          client_id="anon", body_key=json.loads(second).get("conversation_id"))
+    check("user не склеивает разные чаты", k1 != k2, "%s != %s" % (k1, k2))
+
+    # 6е. Слишком длинный идентификатор отклоняется и не сохраняется в мапе.
+    status, _, _ = call(port, "POST", "/v1/chat/completions", body,
+                        {"Content-Type": "application/json", "X-Session-Id": "x" * 257})
+    check("длинный X-Session-Id -> 400", status == 400, "status=%d" % status)
+    check("явный id хранится только в виде хеша",
+          all(not key.startswith(("h:anon|", "c:anon|")) for key in serve.SESSION_MAP))
+
+    # 6ж. Chunked-запрос отклоняется, а OPTIONS без CORS не открывает доступ.
+    status, _, _ = call(port, "POST", "/v1/chat/completions", body,
+                        {"Content-Type": "application/json", "Transfer-Encoding": "chunked"})
+    check("chunked request -> 400", status == 400, "status=%d" % status)
+    status, headers, _ = call(port, "OPTIONS", "/v1/chat/completions",
+                              headers={"Origin": "https://evil.example"})
+    check("OPTIONS с чужим Origin -> 403", status == 403
+          and "Access-Control-Allow-Origin" not in headers, "status=%d" % status)
+
+    # 6з. Внешний режим требует allowlist Host; локальный режим от него не зависит.
+    real_external_hosts = serve.EXTERNAL_HOSTS
+    real_bind_host = srv.server_address[0]
+    try:
+        serve.EXTERNAL_HOSTS = ("api.example.com",)
+        srv.server_address = ("0.0.0.0", srv.server_address[1])
+        status, _, _ = call(port, "GET", "/v1/models",
+                            headers={"Host": "api.example.com:%d" % port})
+        check("внешний allowlist разрешает свой Host", status == 200,
+              "status=%d" % status)
+        status, _, _ = call(port, "GET", "/v1/models",
+                            headers={"Host": "evil.example:%d" % port})
+        check("внешний allowlist отклоняет чужой Host", status == 403,
+              "status=%d" % status)
+    finally:
+        serve.EXTERNAL_HOSTS = real_external_hosts
+        srv.server_address = (real_bind_host, srv.server_address[1])
+
     # 7. Ограничение размера тела
     big = json.dumps({"model": "gigachat", "messages": [{"role": "user", "content": "y" * 200}]})
     serve.MAX_BODY = 50
@@ -197,14 +287,38 @@ try:
     finally:
         os.environ.pop("GIGA_PROXY_KEY", None)
 
-    # 11. Query-строка не попадает в лог
+    # 11. SessionId больше не возвращается клиенту.
+    serve.SESSION_MAP.clear()
+    status, _, data = call(port, "POST", "/v1/chat/completions", body,
+                           {"Content-Type": "application/json"})
+    check("sessionId не раскрывается в ответе",
+          status == 200 and b"session" not in data.lower(),
+          data.decode("utf-8", "replace")[:140])
+
+    # 12. Query-строка и сырое тело ошибочного запроса не попадают в лог.
     import io
     import contextlib
     buf = io.StringIO()
     with contextlib.redirect_stderr(buf):
-        call(port, "GET", "/v1/files?u=https%3A%2F%2Fgc2.cdn.giga.chat%2Fsecret-key")
+        call(port, "GET", "/v1/files?u=https%3A%2F%2Fevil.example%2Fsecret-key")
     check("query скрыт в логе", "secret-key" not in buf.getvalue(),
           buf.getvalue().strip()[:90])
+
+    buf = io.StringIO()
+    with contextlib.redirect_stderr(buf):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.putrequest("POST", "/v1/chat/completions", skip_host=True, skip_accept_encoding=True)
+        conn.putheader("Host", "127.0.0.1:%d" % port)
+        conn.putheader("Content-Length", "20")
+        conn.endheaders()
+        conn.send(b'{"secret":"BODY-MARKER"}')
+        try:
+            conn.getresponse().read()
+        except Exception:
+            pass
+        conn.close()
+    check("сырое тело не попадает в лог", "BODY-MARKER" not in buf.getvalue(),
+          buf.getvalue().strip()[:120])
 finally:
     srv.shutdown()
     srv.server_close()

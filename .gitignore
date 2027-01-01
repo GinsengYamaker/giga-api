@@ -7,7 +7,7 @@ auth.json
 
 # --- Логи и рантайм ---
 *.log
-*.log.1
+*.log.*
 .watchdog.lock
 serve_out.log
 watchdog_out.log

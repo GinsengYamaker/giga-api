@@ -31,8 +31,35 @@ PROFILE = os.path.join(HERE, "profile")
 STATE = os.path.join(HERE, "state.json")
 
 
+def restrict_to_current_user(path, directory=False):
+    """На Windows оставляет доступ к секрету только текущему пользователю."""
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o700 if directory else 0o600)
+        except OSError:
+            pass
+        return
+    try:
+        import subprocess
+        # USERNAME может не совпадать с доменной учётной записью; получаем
+        # полное имя из Python, как при ручной настройке ACL.
+        user = __import__("getpass").getuser()
+        if os.name == "nt" and "\\" not in user:
+            user = os.environ.get("USERDOMAIN", "") + "\\" + user
+        grant = user + (":(OI)(CI)F" if directory else ":F")
+        command = ["icacls", path, "/inheritance:r", "/grant:r", grant]
+        if directory:
+            command += ["/T", "/C"]
+        subprocess.run(
+            command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError) as e:
+        print("не удалось ограничить права на %s: %s" % (path, e), flush=True)
+
+
 def main():
     os.makedirs(PROFILE, exist_ok=True)
+    restrict_to_current_user(PROFILE, directory=True)
 
     with sync_playwright() as p:
         ctx = p.chromium.launch_persistent_context(
@@ -62,6 +89,7 @@ def main():
 
         try:
             ctx.storage_state(path=STATE)
+            restrict_to_current_user(STATE)
             print("state.json сохранён: %s" % STATE, flush=True)
         except Exception as e:
             print("не удалось сохранить state.json: %s" % e, flush=True)
@@ -77,10 +105,17 @@ def main():
     import json
     with open(STATE, encoding="utf-8") as f:
         st = json.load(f)
-    n = sum(1 for c in st.get("cookies", [])
-            if "giga.chat" in c.get("domain", "") or "sber.ru" in c.get("domain", ""))
-    if not n:
-        sys.exit("в state.json нет cookie giga.chat — логин не удался")
+    required = {"_sm_sess", "_sm_user_id", "_sd_user_id"}
+    found = set()
+    for c in st.get("cookies", []):
+        raw_domain = (c.get("domain") or "").lower()
+        if (not raw_domain.startswith(".") and raw_domain == "giga.chat"
+                and c.get("name") in required):
+            found.add(c.get("name"))
+    n = len(found)
+    if n != len(required):
+        sys.exit("в state.json нет минимальных cookie giga.chat: %s"
+                 % ", ".join(sorted(required - found)))
     print("cookie для giga.chat: %d. Можно запускать serve.py" % n, flush=True)
 
 

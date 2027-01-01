@@ -25,7 +25,8 @@
   * system/developer-сообщения GigaChat НЕ принимает (400). Они выбрасываются.
   * messages[] (прошлые ходы) НЕ передаются: контекст живёт только в серверной
     сессии. Прокси держит мапу: ключ диалога -> sessionId.
-    Ключ = X-Session-Key, либо SHA1 от (клиент, модель, первое user-сообщение).
+    Ключ = X-Session-Id / X-Session-Key / conversation_id, либо SHA1 от
+    (клиент, модель, первое user-сообщение).
   * temperature, max_tokens, top_p, stop, tools НЕ поддерживаются сервером.
     Значения принимаются и игнорируются (кроме tools — они не реализованы).
 
@@ -35,13 +36,14 @@
   * CORS по умолчанию ВЫКЛЮЧЕН: без заголовка Access-Control-Allow-Origin
     браузерная страница с другого сайта прочитать ответ не может.
     Включить точечно: GIGA_CORS_ORIGIN=https://example.com
-  * Слушаем только loopback. Слушать наружу без GIGA_PROXY_KEY запрещено,
-    обойти можно явным --insecure.
+  * Слушаем только loopback. Внешний запуск требует GIGA_PROXY_KEY и явный
+    GIGA_ALLOWED_HOSTS. Host принимается только для loopback либо из allowlist,
+    чужой Origin отклоняется до вызова GigaChat.
   * Размер тела запроса и скачиваемого файла ограничен (был неограниченный
     r.read() в память).
-  * Ключ диалога включает идентификатор клиента (отпечаток токена), поэтому два
-    разных клиента с одинаковым первым сообщением больше не попадают в одну
-    серверную сессию.
+  * Ключ диалога включает идентификатор клиента (отпечаток токена) и учитывает
+    X-Session-Id от ZCode, поэтому разные клиенты и разные чаты не попадают в
+    одну серверную сессию.
   * В лог не пишутся query-строки запросов (там пути CDN с rootId аккаунта) и
     идентификаторы аккаунта при старте.
 """
@@ -106,6 +108,14 @@ FILE_HOSTS = tuple(
 
 CORS_ORIGIN = (os.environ.get("GIGA_CORS_ORIGIN") or "").strip()
 
+# Для явно внешнего запуска хосты тоже задаются явно. Для loopback-сервера
+# этот список не используется: там всегда разрешены только локальные имена.
+EXTERNAL_HOSTS = tuple(
+    h.strip().lower().rstrip(".")
+    for h in (os.environ.get("GIGA_ALLOWED_HOSTS") or "").split(",")
+    if h.strip()
+)
+
 
 def host_allowed(url):
     """True, если URL — https и его хост входит в FILE_HOSTS."""
@@ -119,6 +129,28 @@ def host_allowed(url):
     if not host:
         return False
     return any(host == s or host.endswith("." + s) for s in FILE_HOSTS)
+
+
+class AllowedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Не даёт разрешённому CDN перенаправить запрос на посторонний хост."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        newurl = urllib.parse.urljoin(req.full_url, newurl)
+        if not host_allowed(newurl):
+            raise urllib.error.HTTPError(
+                req.full_url, code, "redirect to a disallowed host", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_URL_OPENER = urllib.request.build_opener(AllowedRedirectHandler)
+
+
+def open_allowed(url, timeout):
+    """Открывает URL с проверкой хоста до запроса и на каждом redirect."""
+    if not host_allowed(url):
+        raise ValueError("URL host is not allowed")
+    req = urllib.request.Request(url, headers={"User-Agent": gc.UA})
+    return _URL_OPENER.open(req, timeout=timeout)
 
 
 def human_size(n):
@@ -154,8 +186,8 @@ def client_id_from(headers):
 def dialog_key(messages, model, header_key=None, client_id="anon", body_key=None):
     """Стабильный ключ диалога.
 
-    Порядок: X-Session-Key / conversation_id из тела, иначе
-    SHA1(клиент + модель + ПЕРВОЕ user-сообщение).
+    Порядок: X-Session-Key, X-Session-Id (его шлёт ZCode), conversation_id
+    из тела, иначе SHA1(клиент + модель + ПЕРВОЕ user-сообщение).
 
     Системный промпт в ключ НЕ входит: клиент меняет его каждый ход, и ключ бы
     «плыл», создавая новый чат на каждом сообщении.
@@ -163,10 +195,15 @@ def dialog_key(messages, model, header_key=None, client_id="anon", body_key=None
     client_id обязателен: без него два разных клиента с одинаковым первым
     сообщением попадали в одну серверную сессию и видели чужой контекст.
     """
+    for value in (header_key, body_key):
+        if value is not None and (not isinstance(value, str) or len(value) > 256):
+            raise ValueError("identifier диалога должен быть строкой до 256 символов")
     if header_key:
-        return "h:%s|%s" % (client_id, header_key)
+        raw = "h:%s|%s|%s" % (client_id, model, header_key)
+        return "h:" + hashlib.sha1(raw.encode("utf-8")).hexdigest()[:24]
     if body_key:
-        return "c:%s|%s" % (client_id, body_key)
+        raw = "c:%s|%s|%s" % (client_id, model, body_key)
+        return "c:" + hashlib.sha1(raw.encode("utf-8")).hexdigest()[:24]
 
     first_user = ""
     for m in messages:
@@ -227,16 +264,65 @@ class Handler(BaseHTTPRequestHandler):
     sys_version = ""          # не раскрываем версию Python
 
     def log_message(self, fmt, *a):
-        # query-строку не пишем: в ней бывают пути CDN с rootId аккаунта
-        line = fmt % a
-        if "?" in line:
-            head, _, tail = line.partition("?")
-            rest = tail.partition(" ")[2]
-            line = head + "?<скрыто>" + (" " + rest if rest else "")
+        # Пишем только метод, путь без query и статус. BaseHTTPRequestHandler
+        # может передать в fmt сырой request line или тело при ошибке парсинга.
+        if fmt == '"%s" %s %s' and len(a) >= 3:
+            requestline = str(a[0])
+            parts = requestline.split()
+            method = parts[0] if parts else "?"
+            target = parts[1] if len(parts) > 1 else "?"
+            path = target.split("?", 1)[0]
+            # Только безопасные токены: метод и путь не должны содержать
+            # управляющие символы или произвольные данные парсера.
+            if not method.isalpha() or len(method) > 16 or len(path) > 2048:
+                line = "HTTP request"
+            elif any(ord(c) < 32 or ord(c) == 127 for c in method + path):
+                line = "HTTP request"
+            else:
+                line = '"%s %s" %s %s' % (method, path, a[1], a[2])
+        elif fmt.startswith('code %d, message %s'):
+            line = "HTTP parse error %s" % (a[0] if a else "?")
+        else:
+            line = "HTTP request error"
         sys.stderr.write("%s %s\n" % (time.strftime("%H:%M:%S"), line))
         sys.stderr.flush()
 
     # ---- helpers ----
+
+    def _request_allowed(self):
+        """Защита loopback-сервера от DNS-rebinding и чужих Origin.
+
+        CORS сам по себе не мешает браузеру ОТПРАВИТЬ simple request: он лишь
+        запрещает прочитать ответ. Поэтому при чужом Origin запрос отклоняем
+        до вызова GigaChat, если он не совпадает с явно разрешённым CORS_ORIGIN.
+        """
+        host = (self.headers.get("Host") or "").strip()
+        try:
+            parts = urllib.parse.urlsplit("http://" + host)
+            hostname = (parts.hostname or "").lower().rstrip(".")
+            port = parts.port
+        except ValueError:
+            return False
+        server_host = self.server.server_address[0]
+        loopback_server = server_host in ("127.0.0.1", "::1", "localhost")
+        if loopback_server:
+            if hostname not in ("127.0.0.1", "localhost", "::1"):
+                return False
+        elif hostname not in EXTERNAL_HOSTS:
+            return False
+        if port not in (None, self.server.server_address[1]):
+            return False
+
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and origin.lower() == "null":
+            return False
+        if origin and (not CORS_ORIGIN or origin != CORS_ORIGIN):
+            return False
+        return True
+
+    def _reject_request(self):
+        self.close_connection = True
+        self._err(403, "запрос с неразрешённого Origin/Host", "access_denied")
 
     def _cors(self):
         if CORS_ORIGIN:
@@ -259,6 +345,9 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(code, {"error": {"message": msg, "type": typ, "code": code}})
 
     def _body(self):
+        if (self.headers.get("Transfer-Encoding") or "").lower() != "":
+            self.close_connection = True
+            raise ValueError("поддерживается только Content-Length, chunked-запросы запрещены")
         try:
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
@@ -290,9 +379,25 @@ class Handler(BaseHTTPRequestHandler):
         got = (self.headers.get("Authorization") or "").replace("Bearer ", "").strip()
         return hmac.compare_digest(got, need)
 
+    def do_OPTIONS(self):
+        if not self._request_allowed():
+            return self._reject_request()
+        if not CORS_ORIGIN:
+            return self._err(403, "CORS выключен", "access_denied")
+        self.send_response(204)
+        self.send_header("Content-Length", "0")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers",
+                         "Authorization, Content-Type, X-Session-Key, X-Session-Id")
+        self.send_header("Access-Control-Max-Age", "600")
+        self._cors()
+        self.end_headers()
+
     # ---- GET ----
 
     def do_GET(self):
+        if not self._request_allowed():
+            return self._reject_request()
         p = self.path.split("?")[0].rstrip("/")
 
         if p in ("/health", ""):
@@ -300,7 +405,7 @@ class Handler(BaseHTTPRequestHandler):
                 ok, body = CLIENT.check()
             except Exception as e:
                 return self._send_json(503, {"ok": False, "error": str(e)})
-            return self._send_json(200, {"ok": ok, "auth": body[:200],
+            return self._send_json(200, {"ok": ok, "auth": ok,
                                          "sessions_cached": len(SESSION_MAP)})
 
         if not self._auth_ok():
@@ -369,52 +474,87 @@ class Handler(BaseHTTPRequestHandler):
         return self._err(404, "неизвестный путь: " + p, "not_found")
 
     def _proxy_file(self, url):
-        """Скачивание с CDN. Потоково, с ограничением размера."""
+        """Скачивание с CDN с известным клиенту размером и лимитом."""
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": gc.UA})
-            upstream = urllib.request.urlopen(req, timeout=300)
+            upstream = open_allowed(url, timeout=300)
         except Exception as e:
             return self._err(502, "cdn: %s" % e, "upstream_error")
 
         with upstream:
             ct = upstream.headers.get("Content-Type") or "application/octet-stream"
+            chunked_upstream = (
+                (upstream.headers.get("Transfer-Encoding") or "").lower() == "chunked"
+            )
+            length_header = upstream.headers.get("Content-Length")
+            length = None
+            if length_header is not None and not chunked_upstream:
+                try:
+                    length = int(length_header)
+                except (TypeError, ValueError):
+                    return self._err(502, "некорректный Content-Length от CDN",
+                                     "upstream_error")
+                if length < 0:
+                    return self._err(502, "некорректный Content-Length от CDN",
+                                     "upstream_error")
+                if length > MAX_FILE:
+                    return self._err(502, "файл больше %s" % human_size(MAX_FILE),
+                                     "upstream_error")
+
+            if length is not None:
+                # Известный размер (включая ноль): стримим без буферизации.
+                self._begin_file_response(ct, length)
+                self._copy_file_stream(upstream, length)
+                return
+
+            # Chunked или close-delimited upstream: сначала узнаём размер.
+            # Иначе при превышении лимита клиент мог бы принять обрыв соединения
+            # за корректный конец усечённого файла.
+            fd, temp_path = tempfile.mkstemp(prefix="giga_download_")
+            total = 0
             try:
-                length = int(upstream.headers.get("Content-Length") or 0)
-            except ValueError:
-                length = 0
-            if length > MAX_FILE:
-                return self._err(502, "файл больше %s" % human_size(MAX_FILE),
-                                 "upstream_error")
+                with os.fdopen(fd, "wb") as out:
+                    while True:
+                        chunk = upstream.read(64 * 1024)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > MAX_FILE:
+                            return self._err(502, "файл больше %s" % human_size(MAX_FILE),
+                                             "upstream_error")
+                        out.write(chunk)
+                with open(temp_path, "rb") as src:
+                    self._begin_file_response(ct, total)
+                    self._copy_file_stream(src, total)
+            finally:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
 
-            self.send_response(200)
-            self.send_header("Content-Type", ct)
-            self.send_header("X-Content-Type-Options", "nosniff")
-            if length:
-                self.send_header("Content-Length", str(length))
-            else:
-                self.send_header("Transfer-Encoding", "chunked")
-            self._cors()
-            self.end_headers()
+    def _begin_file_response(self, content_type, length):
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(length))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self._cors()
+        self.end_headers()
 
-            sent = 0
-            while True:
-                chunk = upstream.read(64 * 1024)
-                if not chunk:
-                    break
-                sent += len(chunk)
-                if sent > MAX_FILE:
-                    break
-                if length:
-                    self.wfile.write(chunk)
-                else:
-                    self.wfile.write(("%x\r\n" % len(chunk)).encode() + chunk + b"\r\n")
-            if not length:
-                self.wfile.write(b"0\r\n\r\n")
-            self.wfile.flush()
+    def _copy_file_stream(self, src, length):
+        remaining = length
+        while remaining:
+            chunk = src.read(min(64 * 1024, remaining))
+            if not chunk:
+                # Клиент увидит IncompleteRead: Content-Length обещал больше.
+                break
+            self.wfile.write(chunk)
+            remaining -= len(chunk)
+        self.wfile.flush()
 
     # ---- POST ----
 
     def do_POST(self):
+        if not self._request_allowed():
+            return self._reject_request()
         p = self.path.split("?")[0].rstrip("/")
 
         if p == "/v1/chat/completions":
@@ -460,12 +600,16 @@ class Handler(BaseHTTPRequestHandler):
                     sys.stderr.write("не удалось приложить картинку: %s\n" % e)
 
             cid_client = client_id_from(self.headers)
-            key = dialog_key(
-                messages, model,
-                header_key=self.headers.get("X-Session-Key"),
-                client_id=cid_client,
-                body_key=body.get("conversation_id") or body.get("user"),
-            )
+            try:
+                key = dialog_key(
+                    messages, model,
+                    header_key=(self.headers.get("X-Session-Key")
+                                or self.headers.get("X-Session-Id")),
+                    client_id=cid_client,
+                    body_key=body.get("conversation_id"),
+                )
+            except ValueError as e:
+                return self._err(400, str(e))
             sid = None if body.get("reset") else get_session(key)
 
             cfg = MODELS[model]
@@ -525,8 +669,7 @@ class Handler(BaseHTTPRequestHandler):
             if m:
                 ext = m
             path = os.path.join(d, "in" + ext)
-            req = urllib.request.Request(url, headers={"User-Agent": gc.UA})
-            with urllib.request.urlopen(req, timeout=60) as r, open(path, "wb") as f:
+            with open_allowed(url, timeout=60) as r, open(path, "wb") as f:
                 got = 0
                 while True:
                     chunk = r.read(64 * 1024)
@@ -559,7 +702,6 @@ class Handler(BaseHTTPRequestHandler):
             "id": cid, "object": "chat.completion", "created": created, "model": model,
             "choices": [{"index": 0, "message": msg, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-            "x_gigachat_session": r["session_id"],
         }
 
     def _stream_chat(self, cid, created, model, cfg, text, files, sid, key):
@@ -682,17 +824,18 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--state", default=default_state,
                     help="путь к state.json (по умолчанию рядом со serve.py)")
-    ap.add_argument("--insecure", action="store_true",
-                    help="разрешить слушать не только loopback без GIGA_PROXY_KEY")
     a = ap.parse_args()
 
     if not os.path.exists(a.state):
         sys.exit("нет state.json: %s\nЗапусти python login.py" % a.state)
 
-    if not is_loopback(a.host) and not os.environ.get("GIGA_PROXY_KEY") and not a.insecure:
-        sys.exit("отказ: слушать %s без GIGA_PROXY_KEY = открытый доступ к аккаунту.\n"
-                 "Задай GIGA_PROXY_KEY или запусти с --insecure, если понимаешь риск."
-                 % a.host)
+    if not is_loopback(a.host):
+        if not os.environ.get("GIGA_PROXY_KEY"):
+            sys.exit("отказ: слушать %s без GIGA_PROXY_KEY = открытый доступ к аккаунту."
+                     % a.host)
+        if not EXTERNAL_HOSTS:
+            sys.exit("отказ: для внешнего запуска задай GIGA_ALLOWED_HOSTS "
+                     "(через запятую), иначе Host-фильтр отклонит все запросы.")
 
     STATE_PATH = a.state
     CLIENT = gc.GigaClient(STATE_PATH)
@@ -706,8 +849,6 @@ def main():
 
     # Идентификаторы в лог не пишем: это личные данные аккаунта.
     print("giga-api на http://%s:%d" % (a.host, a.port), flush=True)
-    print("  аккаунт: %s…" % hashlib.sha1(
-        ("%s%s" % ids).encode("utf-8")).hexdigest()[:8], flush=True)
     print("  модели: %s" % ", ".join(MODELS), flush=True)
     print("  auth: %s, cors: %s, файлы: %s" % (
         "включена" if os.environ.get("GIGA_PROXY_KEY") else "ВЫКЛЮЧЕНА",

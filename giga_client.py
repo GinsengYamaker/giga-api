@@ -15,6 +15,7 @@ import time
 import uuid
 import urllib.request
 import urllib.error
+import urllib.parse
 
 BASE = "https://giga.chat"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -29,6 +30,35 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 # Список всех агентов: GET /v1/agents (прокси отдаёт его как есть).
 ROLE_CHAT = "chat"
 ROLE_ASSIST = "assistant"
+
+# Минимальный набор, подтверждённый живой проверкой auth + identifiers + agents.
+# Остальные cookie giga.chat (analytics, top100, tmr и т.п.) не отправляем.
+SESSION_COOKIE_NAMES = frozenset(("_sm_sess", "_sm_user_id", "_sd_user_id"))
+
+
+class SameHostRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Не отправляет Cookie на другой хост и не понижает HTTPS до HTTP."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old = urllib.parse.urlsplit(req.full_url)
+        new = urllib.parse.urlsplit(urllib.parse.urljoin(req.full_url, newurl))
+        if (new.scheme != "https" or new.hostname != old.hostname
+                or (new.port or 443) != (old.port or 443)):
+            raise urllib.error.HTTPError(
+                req.full_url, code, "cross-host redirect refused", headers, fp)
+        absolute = urllib.parse.urljoin(req.full_url, newurl)
+        redirected = super().redirect_request(req, fp, code, msg, headers, absolute)
+        if redirected is not None and redirected.host != req.host:
+            raise urllib.error.HTTPError(
+                req.full_url, code, "cross-host redirect refused", headers, fp)
+        return redirected
+
+
+_OPENER = urllib.request.build_opener(SameHostRedirectHandler)
+
+
+def open_same_host(req, timeout):
+    return _OPENER.open(req, timeout=timeout)
 
 
 class GigaError(Exception):
@@ -56,14 +86,16 @@ class GigaClient:
             st = json.load(f)
         jar = []
         for c in st.get("cookies", []):
-            dom = (c.get("domain") or "").lstrip(".").lower()
-            # Только cookie самого giga.chat. Раньше сюда попадали и sber.ru
-            # (bid, adtech_uid, sid_user и т.п.) — это чужие идентификаторы,
-            # которые незачем отправлять на giga.chat.
-            if dom == "giga.chat" or dom.endswith(".giga.chat"):
+            raw_domain = (c.get("domain") or "").lower()
+            dom = raw_domain.lstrip(".")
+            # Только host-only cookie самого giga.chat из минимального
+            # сессионного набора. Domain/поддомены и analytics не отправляем.
+            if (not raw_domain.startswith(".") and dom == "giga.chat"
+                    and c.get("name") in SESSION_COOKIE_NAMES):
                 jar.append("%s=%s" % (c["name"], c["value"]))
         if not jar:
-            raise GigaError("в state.json нет cookie для giga.chat")
+            raise GigaError("в state.json нет минимальных cookie giga.chat: %s"
+                            % ", ".join(sorted(SESSION_COOKIE_NAMES)))
         self._cookie = "; ".join(jar)
         self._ids = None
         self._agents = None
@@ -245,7 +277,7 @@ class GigaClient:
         for attempt in range(retries + 1):
             req = urllib.request.Request(url, data=data, headers=headers, method=method)
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                with open_same_host(req, timeout=self.timeout) as r:
                     return r.status, r.read().decode("utf-8", errors="replace")
             except urllib.error.HTTPError as e:
                 return e.code, e.read().decode("utf-8", errors="replace")
@@ -285,7 +317,7 @@ class GigaClient:
         deltas = []
         final = None
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            with open_same_host(req, timeout=self.timeout) as r:
                 for raw in r:
                     line = raw.decode("utf-8", errors="replace").strip()
                     if not line.startswith("data:"):
