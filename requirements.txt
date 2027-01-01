@@ -1,0 +1,10 @@
+# Зависимости giga-api
+#
+# Сервер (serve.py, giga_client.py, watchdog.py) работает на чистой
+# стандартной библиотеке Python 3.9+ — ничего ставить не нужно.
+#
+# Playwright нужен ТОЛЬКО для login.py (получить cookie один раз):
+#   pip install playwright
+#   playwright install msedge
+
+# playwright>=1.40

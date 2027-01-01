@@ -1,0 +1,37 @@
+# --- Секреты и живая сессия: НИКОГДА не коммитить ---
+state.json
+cookies.txt
+profile/
+auth.json
+*.cookies
+
+# --- Логи и рантайм ---
+*.log
+*.log.1
+.watchdog.lock
+serve_out.log
+watchdog_out.log
+watchdog.log
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# --- Редакторы и ОС ---
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# --- Локальные заметки, которых не должно быть в публичном репо ---
+NOTES.local.md
+*.local.md
